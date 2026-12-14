@@ -1040,8 +1040,26 @@ class NewsCalendarMonitor:
         msg += SEP + "\n"
 
         if not days:
-            msg += "\n✅ <b>ALL CLEAR</b> — Nicio știre High Impact săptămâna viitoare.\n"
-            msg += "🟢 Condiții optime de tranzacționare.\n"
+            try:
+                from news_calendar_utils import news_sync_failed, read_upcoming_news_payload
+                _payload = read_upcoming_news_payload()
+                if news_sync_failed(_payload):
+                    msg += (
+                        "\n⚠️ <b>Eroare sincronizare calendar Forex Factory</b> "
+                        "(nu s-au putut prelua știrile)\n"
+                    )
+                    _note = _payload.get("sync_note") or ""
+                    if _note:
+                        msg += f"<i>{_note}</i>\n"
+                    msg += (
+                        "<i>Rulează <code>scripts/run_news_fetcher.ps1</code> pe VPS.</i>\n"
+                    )
+                else:
+                    msg += "\n✅ <b>ALL CLEAR</b> — Nicio știre High Impact săptămâna viitoare.\n"
+                    msg += "🟢 Condiții optime de tranzacționare.\n"
+            except Exception:
+                msg += "\n✅ <b>ALL CLEAR</b> — Nicio știre High Impact săptămâna viitoare.\n"
+                msg += "🟢 Condiții optime de tranzacționare.\n"
         else:
             for dk in sorted(days.keys()):
                 label  = day_labels[dk]

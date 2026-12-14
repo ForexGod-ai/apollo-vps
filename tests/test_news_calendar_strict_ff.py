@@ -7,20 +7,23 @@ from pathlib import Path
 
 import news_calendar_utils as ncu
 
-FIXED_NOW = datetime(2026, 10, 3, 13, 0, tzinfo=timezone.utc)
-
-
 def test_load_high_impact_skips_manual_when_ff_sourced(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    future = now + __import__("datetime").timedelta(days=3)
+    manual_day = now + __import__("datetime").timedelta(days=5)
     upcoming = tmp_path / "upcoming_news.json"
     manual_path = tmp_path / "economic_calendar.json"
     upcoming.write_text(
         json.dumps({
             "source_provider": "forexfactory_html",
-            "last_updated": FIXED_NOW.isoformat(),
+            "sync_status": "ok",
+            "last_updated": now.isoformat(),
             "events": [{
-                "date": "2026-10-06",
+                "date": future.strftime("%Y-%m-%d"),
                 "time": "07:35",
-                "datetime_utc": "2026-10-06T07:35:00+00:00",
+                "datetime_utc": future.replace(
+                    hour=7, minute=35, second=0, microsecond=0,
+                ).isoformat(),
                 "currency": "JPY",
                 "event": "BOJ Gov Ueda Speaks",
                 "impact": "High",
@@ -33,10 +36,12 @@ def test_load_high_impact_skips_manual_when_ff_sourced(tmp_path, monkeypatch):
     )
     manual_path.write_text(
         json.dumps({
-            "custom_events_october_2026": [{
-                "date": "2026-10-08",
+            "custom_events_manual": [{
+                "date": manual_day.strftime("%Y-%m-%d"),
                 "time": "12:30",
-                "datetime_utc": "2026-10-08T12:30:00+00:00",
+                "datetime_utc": manual_day.replace(
+                    hour=12, minute=30, second=0, microsecond=0,
+                ).isoformat(),
                 "currency": "USD",
                 "event": "Unemployment Claims",
                 "impact": "High",

@@ -34,8 +34,18 @@ from typing import List, Dict, Optional, Tuple
 
 # Setup logging — UTF-8 safe stdout for Windows cp1252 compatibility
 import io as _io
-_utf8_stdout = _io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace') if hasattr(sys.stdout, 'buffer') else sys.stdout
-_stream_handler = logging.StreamHandler(_utf8_stdout)
+
+def _logging_stream():
+    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return sys.stdout
+    if hasattr(sys.stdout, "buffer"):
+        return _io.TextIOWrapper(
+            sys.stdout.buffer, encoding="utf-8", errors="replace",
+        )
+    return sys.stdout
+
+
+_stream_handler = logging.StreamHandler(_logging_stream())
 _stream_handler.setFormatter(logging.Formatter('%(asctime)s | %(levelname)-8s | %(message)s'))
 _logs_dir = Path(__file__).parent.resolve() / 'logs'
 _logs_dir.mkdir(exist_ok=True)
@@ -651,43 +661,50 @@ def fetch_forexfactory_high_impact(days_ahead: int = 14) -> Tuple[List[Dict], st
 
 def fetch_all_merged(days_ahead: int = 14, debug: bool = False) -> List[Dict]:
     """
-    V68 — ForexFactory High only: HTML scrape, then mirror JSON fallback.
+    V69 — ForexFactory High: mirror JSON primary, HTML secondary, merged dedupe.
     """
     global LAST_SOURCE_PROVIDER, LAST_HTML_PAGES_FETCHED
     LAST_SOURCE_PROVIDER = ""
     LAST_HTML_PAGES_FETCHED = 0
 
-    html_events, html_meta, pages_ok = fetch_forexfactory_high_impact(days_ahead=days_ahead)
+    ff, ff_live = fetch_forexfactory_mirror(days_ahead=days_ahead)
+    mirror_high = [e for e in ff if e.get("impact") == "High"]
+    if mirror_high:
+        logger.info(
+            f"📊 FF mirror: {len(mirror_high)} High events (live={ff_live})"
+        )
+
+    html_events, html_meta, pages_ok = fetch_forexfactory_high_impact(
+        days_ahead=days_ahead,
+    )
     LAST_HTML_PAGES_FETCHED = pages_ok
 
-    if html_events:
-        LAST_SOURCE_PROVIDER = "forexfactory_html"
-        logger.info(f"📊 FF HTML: {len(html_events)} High events")
-        if debug:
-            logger.debug(f"DEBUG FF HTML sample: {html_events[:3]}")
-        return html_events
-
-    if pages_ok > 0:
-        LAST_SOURCE_PROVIDER = "forexfactory_html"
+    if pages_ok > 0 and not html_events:
         logger.warning(
-            f"⚠️ FF HTML returned 0 High events after {pages_ok} page(s) — "
-            f"see debug_ff.html ({html_meta})"
+            "⚠️ FF HTML returned 200 OK but 0 events parsed — "
+            "falling back to mirror/backup "
+            f"(see debug_ff.html — {html_meta})"
         )
-        return []
+    elif pages_ok == 0 and not html_events:
+        logger.warning(f"⚠️ FF HTML scrape unavailable: {html_meta}")
 
-    logger.warning(f"⚠️ FF HTML scrape unavailable: {html_meta}")
+    if html_events:
+        logger.info(f"📊 FF HTML: {len(html_events)} High events")
 
-    ff, ff_live = fetch_forexfactory_mirror(days_ahead=days_ahead)
-    ff_high = [e for e in ff if e.get("impact") == "High"]
-    if ff_high:
-        LAST_SOURCE_PROVIDER = "forexfactory_mirror"
-        merged = deduplicate_events(ff_high)
+    combined = deduplicate_events(mirror_high + html_events)
+    if combined:
+        if mirror_high and html_events:
+            LAST_SOURCE_PROVIDER = "forexfactory_merged"
+        elif mirror_high:
+            LAST_SOURCE_PROVIDER = "forexfactory_mirror"
+        else:
+            LAST_SOURCE_PROVIDER = "forexfactory_html"
         logger.info(
-            f"📊 FF mirror fallback: {len(merged)} High (live={ff_live})"
+            f"✅ FF merged High: {len(combined)} ({LAST_SOURCE_PROVIDER})"
         )
         if debug:
-            logger.debug(f"DEBUG FF mirror sample: {merged[:3]}")
-        return merged
+            logger.debug(f"DEBUG FF sample: {combined[:3]}")
+        return combined
 
     if os.getenv("ALLOW_TE_NEWS_FALLBACK", "").strip() == "1":
         te = fetch_trading_economics(days_ahead=days_ahead)
@@ -728,52 +745,175 @@ def deduplicate_events(events: List[Dict]) -> List[Dict]:
     return unique
 
 
+def _parse_saved_event_dt(event: Dict) -> Optional[datetime]:
+    dt_str = event.get("datetime_utc") or event.get("datetime") or ""
+    if not dt_str:
+        date_str = event.get("date", "")
+        time_str = event.get("time", "12:00")
+        if not date_str:
+            return None
+        try:
+            dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
+            return dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    try:
+        dt = datetime.fromisoformat(str(dt_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _future_high_events_from_payload(
+    payload: dict,
+    *,
+    days_ahead: int = 14,
+) -> List[Dict]:
+    """High-impact rows still in the forward window."""
+    now = datetime.now(timezone.utc)
+    end = horizon_end(now, days_ahead)
+    raw = payload.get("events") or []
+    kept: List[Dict] = []
+    for raw_e in raw:
+        if not isinstance(raw_e, dict):
+            continue
+        if str(raw_e.get("impact", "")).strip().lower() not in (
+            "high",
+            "high impact expected",
+            "red",
+        ):
+            continue
+        dt = _parse_saved_event_dt(raw_e)
+        if dt is None or dt < now - timedelta(hours=1) or dt > end:
+            continue
+        kept.append(raw_e)
+    kept.sort(key=lambda e: e.get("datetime_utc", ""))
+    return kept
+
+
+def load_existing_upcoming_payload() -> dict:
+    if not OUTPUT_FILE.exists():
+        return {}
+    try:
+        with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def save_events(
     events: List[Dict],
     source_provider: Optional[str] = None,
     *,
     allow_empty: bool = False,
     sync_note: Optional[str] = None,
+    sync_failed: bool = False,
 ) -> bool:
-    """Save fetched High impact events to data/upcoming_news.json (overwrites stale cache)."""
+    """Save fetched High impact events to data/upcoming_news.json."""
     try:
         OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
 
         high_events = [e for e in events if e.get("impact") == "High"]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing = load_existing_upcoming_payload()
+        preserved = _future_high_events_from_payload(existing, days_ahead=14)
+
+        provider = (source_provider or LAST_SOURCE_PROVIDER or "").strip()
+        if not provider and high_events:
+            sources = {str(e.get("source", "")) for e in high_events}
+            if sources <= {"forexfactory_html"}:
+                provider = "forexfactory_html"
+            elif sources <= {"forexfactory_mirror"}:
+                provider = "forexfactory_mirror"
+            elif sources <= {"forexfactory_html", "forexfactory_mirror"}:
+                provider = "forexfactory_merged"
+
+        is_failure = sync_failed or provider == "sync_failed"
+
+        if not high_events:
+            if is_failure and preserved:
+                logger.warning(
+                    f"⚠️ Sync failed — preserving {len(preserved)} future High event(s) "
+                    f"in {OUTPUT_FILE}"
+                )
+                last_ok = existing.get("last_successful_sync") or existing.get(
+                    "last_updated"
+                )
+                output = {
+                    "last_updated": now_iso,
+                    "last_successful_sync": last_ok,
+                    "sync_status": "failed",
+                    "source_provider": "sync_failed",
+                    "event_count": len(preserved),
+                    "high_count": len(preserved),
+                    "medium_count": 0,
+                    "events": preserved,
+                }
+                if sync_note:
+                    output["sync_note"] = sync_note
+                with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+                    json.dump(output, f, indent=2, ensure_ascii=False)
+                return True
+
+            if not high_events and not allow_empty:
+                logger.error(
+                    "❌ Refusing to write empty upcoming_news.json "
+                    "(use allow_empty=True or sync_failed with preserved data)"
+                )
+                return False
+
+            if not preserved and not OUTPUT_FILE.exists():
+                pass  # allow first-time empty write below
+            elif not preserved:
+                pass
+            elif preserved and not is_failure:
+                high_events = preserved
 
         if not high_events and not allow_empty:
             logger.error("❌ Refusing to write empty upcoming_news.json (use allow_empty=True)")
             return False
 
-        provider = (source_provider or LAST_SOURCE_PROVIDER or "").strip()
-        if not provider and high_events:
-            sources = {str(e.get("source", "")) for e in high_events}
-            if sources == {"forexfactory_html"}:
-                provider = "forexfactory_html"
-            elif sources == {"forexfactory_mirror"}:
-                provider = "forexfactory_mirror"
+        high_events.sort(key=lambda e: e.get("datetime_utc", ""))
 
-        high_events.sort(key=lambda e: e.get('datetime_utc', ''))
+        sync_status = "ok" if high_events and not is_failure else (
+            "failed" if is_failure else "ok"
+        )
+        last_successful_sync = (
+            now_iso if high_events and not is_failure
+            else existing.get("last_successful_sync")
+        )
 
         output = {
-            'last_updated': datetime.now(timezone.utc).isoformat(),
-            'source_provider': provider,
-            'event_count': len(high_events),
-            'high_count': len(high_events),
-            'medium_count': 0,
-            'events': high_events,
+            "last_updated": now_iso,
+            "last_successful_sync": last_successful_sync,
+            "sync_status": sync_status,
+            "source_provider": provider or ("sync_failed" if is_failure else ""),
+            "event_count": len(high_events),
+            "high_count": len(high_events),
+            "medium_count": 0,
+            "events": high_events,
         }
         if sync_note:
-            output['sync_note'] = sync_note
+            output["sync_note"] = sync_note
 
-        with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
 
-        if high_events:
-            logger.info(f"💾 Saved {len(high_events)} High events to {OUTPUT_FILE} ({provider})")
+        if high_events and sync_status == "ok":
+            logger.info(
+                f"💾 Saved {len(high_events)} High events to {OUTPUT_FILE} ({provider})"
+            )
+        elif is_failure:
+            logger.warning(
+                f"💾 Recorded sync failure on {OUTPUT_FILE} "
+                f"({len(high_events)} events kept)"
+            )
         else:
             logger.warning(
-                f"💾 Cleared stale upcoming_news.json — 0 High events ({provider})"
+                f"💾 Cleared upcoming_news.json — 0 High events ({provider})"
             )
         return True
 
@@ -910,9 +1050,10 @@ def main():
             [],
             source_provider=provider or "sync_failed",
             allow_empty=True,
+            sync_failed=True,
             sync_note=note,
         ):
-            logger.warning(f"⚠️ {note} — stale upcoming_news.json cleared")
+            logger.warning(f"⚠️ {note} — sync_failed recorded (events preserved if any)")
         logger.error("❌ Failed to fetch news: all sources returned 0 events")
         logger.error(
             "💡 Inspect debug_ff.html, cloudscraper, FF mirror thisweek JSON; "

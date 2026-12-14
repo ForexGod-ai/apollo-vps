@@ -1413,7 +1413,8 @@ class TelegramCommandCenter:
                     [],
                     source_provider=LAST_SOURCE_PROVIDER or "sync_failed",
                     allow_empty=True,
-                    sync_note="auto-refresh: no High events",
+                    sync_failed=True,
+                    sync_note="auto-refresh: no High events from FF sources",
                 )
 
         try:
@@ -1432,7 +1433,9 @@ class TelegramCommandCenter:
         from news_calendar_utils import (
             load_high_impact_events,
             news_strict_ff_enabled,
+            news_sync_failed,
             parse_event_datetime,
+            read_upcoming_news_payload,
             UPCOMING_NEWS_FILE,
         )
 
@@ -1507,12 +1510,10 @@ class TelegramCommandCenter:
             )
 
             if not upcoming:
+                _payload = read_upcoming_news_payload()
                 cache_expired = False
                 if UPCOMING_NEWS_FILE.exists():
                     try:
-                        import json as _json_news
-                        with open(UPCOMING_NEWS_FILE, 'r', encoding='utf-8') as _nf:
-                            _payload = _json_news.load(_nf)
                         _lu = _payload.get('last_updated')
                         if _lu:
                             _lu_dt = datetime.fromisoformat(str(_lu).replace('Z', '+00:00'))
@@ -1523,12 +1524,22 @@ class TelegramCommandCenter:
                     except Exception:
                         cache_expired = True
 
+                _sync_failed = news_sync_failed(_payload)
+
                 if not news_path.exists():
                     msg += (
                         "⚠️ <b>Lipsește fișierul de știri</b>\n"
                         f"<code>{news_path}</code>\n"
                         "Nu pot lista evenimente HIGH până la primul sync.\n"
                     )
+                elif _sync_failed:
+                    msg += (
+                        "⚠️ <b>Eroare sincronizare calendar Forex Factory</b> "
+                        "(nu s-au putut prelua știrile)\n"
+                    )
+                    _note = _payload.get("sync_note") or ""
+                    if _note:
+                        msg += f"<i>{_note}</i>\n"
                 elif cache_expired or refresh_note.startswith("error"):
                     msg += (
                         "⚠️ <b>News cache expirat sau refresh eșuat</b>\n"
@@ -1546,9 +1557,13 @@ class TelegramCommandCenter:
                 else:
                     msg += "✅ <b>All clear</b> — fără evenimente HIGH în următoarele 14 zile.\n"
                 stale = ""
-                if news_path.exists() and not cache_expired:
+                if (
+                    news_path.exists()
+                    and not cache_expired
+                    and not _sync_failed
+                ):
                     stale = " (fișier present dar fără HIGH în fereastră)"
-                elif news_path.exists() and cache_expired:
+                elif news_path.exists() and cache_expired and not _sync_failed:
                     stale = " (upcoming_news.json expirat)"
                 msg += f"\n<i>Sursă: {source or 'upcoming_news.json'}{stale}</i>"
                 msg += f"\n<i>Path: <code>{news_path}</code></i>"

@@ -154,9 +154,42 @@ def news_strict_ff_enabled() -> bool:
     return os.getenv("NEWS_STRICT_FF", "1").strip().lower() not in ("0", "false", "no")
 
 
+def read_upcoming_news_payload() -> dict:
+    if not UPCOMING_NEWS_FILE.exists():
+        return {}
+    try:
+        with open(UPCOMING_NEWS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def news_sync_failed(payload: Optional[dict] = None) -> bool:
+    """True when last JSON write recorded a failed FF sync (not a true all-clear)."""
+    payload = payload if payload is not None else read_upcoming_news_payload()
+    if not payload:
+        return False
+    provider = str(payload.get("source_provider") or "").lower()
+    sync_status = str(payload.get("sync_status") or "").lower()
+    if provider == "sync_failed" or sync_status == "failed":
+        return True
+    high_count = payload.get("high_count")
+    if provider == "sync_failed" and (high_count == 0 or high_count is None):
+        return True
+    return False
+
+
 def upcoming_news_ff_sourced(payload: dict) -> bool:
     provider = str(payload.get("source_provider") or "").lower()
-    if provider in ("forexfactory_html", "forexfactory_mirror", "sync_failed"):
+    sync_status = str(payload.get("sync_status") or "").lower()
+    if provider == "sync_failed" or sync_status == "failed":
+        return False
+    if provider in (
+        "forexfactory_html",
+        "forexfactory_mirror",
+        "forexfactory_merged",
+    ):
         return True
     raw = payload.get("events") or []
     if not raw:

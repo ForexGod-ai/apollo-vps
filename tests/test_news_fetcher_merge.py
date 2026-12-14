@@ -102,20 +102,54 @@ def test_fetch_all_merged_html_primary_no_manual_ctrader():
     }
     with patch.object(
         nf,
-        "fetch_forexfactory_high_impact",
-        return_value=([html_event], "forexfactory_html", 2),
+        "fetch_forexfactory_mirror",
+        return_value=([], True),
     ):
-        with patch.object(nf, "fetch_forexfactory_mirror") as mock_mirror:
+        with patch.object(
+            nf,
+            "fetch_forexfactory_high_impact",
+            return_value=([html_event], "forexfactory_html", 2),
+        ):
             with patch.object(nf, "fetch_ctrader_calendar") as mock_ct:
                 with patch.object(nf, "fetch_from_manual_calendar") as mock_man:
                     merged = nf.fetch_all_merged(days_ahead=14)
 
     assert len(merged) == 1
     assert merged[0]["source"] == "forexfactory_html"
-    mock_mirror.assert_not_called()
     mock_ct.assert_not_called()
     mock_man.assert_not_called()
     assert nf.LAST_SOURCE_PROVIDER == "forexfactory_html"
+
+
+def test_fetch_all_merged_html_200_zero_rows_uses_mirror():
+    mirror_events = [
+        {
+            "date": "2026-10-06",
+            "time": "07:35",
+            "datetime_utc": "2026-10-06T07:35:00+00:00",
+            "currency": "JPY",
+            "event": "BOJ Gov Ueda Speaks",
+            "impact": "High",
+            "forecast": "",
+            "previous": "",
+            "source": "forexfactory_mirror",
+        },
+    ]
+    with patch.object(
+        nf,
+        "fetch_forexfactory_mirror",
+        return_value=(mirror_events, True),
+    ):
+        with patch.object(
+            nf,
+            "fetch_forexfactory_high_impact",
+            return_value=([], "parsed 0", 2),
+        ):
+            merged = nf.fetch_all_merged(days_ahead=14)
+
+    assert len(merged) == 1
+    assert merged[0]["event"] == "BOJ Gov Ueda Speaks"
+    assert nf.LAST_SOURCE_PROVIDER == "forexfactory_mirror"
 
 
 def test_fetch_all_merged_mirror_fallback_high_only():
@@ -166,6 +200,48 @@ def test_save_events_allow_empty_clears_stale(tmp_path, monkeypatch):
     assert payload["source_provider"] == "forexfactory_html"
 
 
+def test_save_events_sync_failed_preserves_future_high(tmp_path, monkeypatch):
+    out = tmp_path / "upcoming_news.json"
+    now = datetime.now(timezone.utc)
+    future_dt = now + timedelta(days=5)
+    future_iso = future_dt.strftime("%Y-%m-%dT12:00:00+00:00")
+    out.write_text(
+        json.dumps({
+            "sync_status": "ok",
+            "source_provider": "forexfactory_mirror",
+            "last_successful_sync": now.isoformat(),
+            "events": [{
+                "date": future_dt.strftime("%Y-%m-%d"),
+                "time": "12:00",
+                "datetime_utc": future_iso,
+                "currency": "USD",
+                "event": "CPI m/m",
+                "impact": "High",
+                "forecast": "",
+                "previous": "",
+                "source": "forexfactory_mirror",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(nf, "OUTPUT_FILE", out)
+
+    ok = nf.save_events(
+        [],
+        source_provider="sync_failed",
+        allow_empty=True,
+        sync_failed=True,
+        sync_note="all sources empty",
+    )
+
+    assert ok
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["sync_status"] == "failed"
+    assert len(payload["events"]) == 1
+    assert payload["events"][0]["event"] == "CPI m/m"
+    assert payload["source_provider"] == "sync_failed"
+
+
 def test_save_events_writes_source_provider(tmp_path, monkeypatch):
     out = tmp_path / "upcoming_news.json"
     monkeypatch.setattr(nf, "OUTPUT_FILE", out)
@@ -186,3 +262,5 @@ def test_save_events_writes_source_provider(tmp_path, monkeypatch):
     assert payload["source_provider"] == "forexfactory_html"
     assert payload["high_count"] == 1
     assert payload["medium_count"] == 0
+    assert payload["sync_status"] == "ok"
+    assert payload.get("last_successful_sync")
