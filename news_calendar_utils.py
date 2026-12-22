@@ -236,6 +236,88 @@ def load_high_impact_events(days_ahead: int = 14) -> List[Dict]:
     return merged
 
 
+DEFAULT_NEWS_REFRESH_MAX_AGE_HOURS = 6.0
+
+
+def upcoming_news_age_hours(
+    now: Optional[datetime] = None,
+) -> Optional[float]:
+    """Hours since last_updated on upcoming_news.json; None if missing/unparseable."""
+    now = now or datetime.now(timezone.utc)
+    payload = read_upcoming_news_payload()
+    if not payload:
+        return None if not UPCOMING_NEWS_FILE.exists() else 9999.0
+    lu = payload.get("last_updated")
+    if not lu:
+        return 9999.0
+    try:
+        lu_dt = datetime.fromisoformat(str(lu).replace("Z", "+00:00"))
+        if lu_dt.tzinfo is None:
+            lu_dt = lu_dt.replace(tzinfo=timezone.utc)
+        return (now - lu_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+    except Exception:
+        return 9999.0
+
+
+def needs_upcoming_news_live_refresh(
+    days_ahead: int = 7,
+    max_age_hours: float = DEFAULT_NEWS_REFRESH_MAX_AGE_HOURS,
+    *,
+    force: bool = False,
+) -> Tuple[bool, str]:
+    """
+    True when live news_fetcher refresh should run before WAR MAP / reports.
+    """
+    if force:
+        return True, "forced"
+
+    if not UPCOMING_NEWS_FILE.exists():
+        return True, "missing_file"
+
+    payload = read_upcoming_news_payload()
+    if news_sync_failed(payload):
+        return True, "sync_failed"
+
+    age = upcoming_news_age_hours()
+    if age is None or age > max_age_hours:
+        return True, "stale"
+
+    horizon = load_from_upcoming_news(days_ahead=days_ahead)
+    if not horizon:
+        return True, "empty_window"
+
+    return False, ""
+
+
+def ensure_upcoming_news_fresh(
+    days_ahead: int = 14,
+    horizon_days: int = 7,
+    max_age_hours: float = DEFAULT_NEWS_REFRESH_MAX_AGE_HOURS,
+    *,
+    force: bool = False,
+    reason: str = "",
+) -> Dict:
+    """
+    Conditionally run news_fetcher.refresh_upcoming_news (in-process, no subprocess).
+    """
+    need, why = needs_upcoming_news_live_refresh(
+        days_ahead=horizon_days,
+        max_age_hours=max_age_hours,
+        force=force,
+    )
+    if not need:
+        return {"skipped": True, "trigger": "", "reason": reason}
+
+    from news_fetcher import refresh_upcoming_news
+
+    note = f"{reason}:{why}" if reason else why
+    result = refresh_upcoming_news(days_ahead=days_ahead, sync_note=note)
+    result["skipped"] = False
+    result["trigger"] = why
+    result["reason"] = reason
+    return result
+
+
 def minutes_until_event(event: Dict, now: Optional[datetime] = None) -> Optional[float]:
     """Positive = event in future; negative = event passed."""
     dt = parse_event_datetime(event)

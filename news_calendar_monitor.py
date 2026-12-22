@@ -176,6 +176,17 @@ class NewsCalendarMonitor:
         self._war_map_sent_week: Optional[str] = None
         self._war_map_sent_file = Path(__file__).parent / 'data' / 'war_map_last_sent.txt'
         self._load_war_map_sent_week()  # restore from disk
+        self._pending_news_retry_file = (
+            Path(__file__).parent / 'data' / 'pending_news_retry.json'
+        )
+        self._last_news_scheduled_slot: Optional[str] = None
+        self._last_periodic_news_refresh: Optional[datetime] = None
+        self._war_map_retry_minutes = int(
+            os.getenv("WAR_MAP_NEWS_RETRY_MIN", "20"),
+        )
+        self._war_map_max_retries = int(
+            os.getenv("WAR_MAP_NEWS_MAX_RETRIES", "24"),
+        )
         
         # Timezone for Romania (Europe/Bucharest — EET/EEST automatic)
         if HAS_PYTZ:
@@ -962,6 +973,195 @@ class NewsCalendarMonitor:
         except Exception as e:
             logger.warning(f"⚠️ Could not save war map sent week: {e}")
 
+    def _war_map_week_key(self, now: datetime) -> str:
+        if now.weekday() == 6:
+            coming_monday = now + timedelta(days=1)
+        else:
+            coming_monday = now - timedelta(days=now.weekday())
+        return coming_monday.strftime("%Y-W%W")
+
+    def _load_pending_news_retry(self) -> Optional[dict]:
+        try:
+            if not self._pending_news_retry_file.exists():
+                return None
+            import json as _json
+            with open(self._pending_news_retry_file, 'r', encoding='utf-8') as f:
+                data = _json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.warning(f"⚠️ pending_news_retry load failed: {e}")
+            return None
+
+    def _save_pending_news_retry(self, data: Optional[dict]) -> None:
+        try:
+            self._pending_news_retry_file.parent.mkdir(parents=True, exist_ok=True)
+            if not data:
+                if self._pending_news_retry_file.exists():
+                    self._pending_news_retry_file.unlink()
+                return
+            import json as _json
+            with open(self._pending_news_retry_file, 'w', encoding='utf-8') as f:
+                _json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"⚠️ pending_news_retry save failed: {e}")
+
+    def _arm_war_map_news_retry(self, now: datetime, attempts: int = 0) -> None:
+        week_key = self._war_map_week_key(now)
+        next_retry = now + timedelta(minutes=self._war_map_retry_minutes)
+        self._save_pending_news_retry({
+            "week_key": week_key,
+            "attempts": attempts,
+            "next_retry_at": next_retry.isoformat(),
+            "created_at": now.isoformat(),
+        })
+        logger.info(
+            f"📋 WAR MAP deferred (news empty, mirror may lag) — "
+            f"retry #{attempts + 1} at {next_retry.strftime('%Y-%m-%d %H:%M')} EET"
+        )
+
+    def _pending_war_map_retry_due(self, now: datetime, pending: dict) -> bool:
+        raw = pending.get("next_retry_at")
+        if not raw:
+            return True
+        try:
+            due = datetime.fromisoformat(str(raw))
+            if due.tzinfo is None and self.local_tz:
+                due = self.local_tz.localize(due)
+            elif due.tzinfo and self.local_tz:
+                due = due.astimezone(self.local_tz)
+            return now >= due
+        except Exception:
+            return True
+
+    def _ensure_news_cache_fresh(
+        self,
+        reason: str,
+        *,
+        force: bool = False,
+        max_age_hours: float = 6.0,
+    ) -> dict:
+        from news_calendar_utils import ensure_upcoming_news_fresh
+
+        result = ensure_upcoming_news_fresh(
+            days_ahead=14,
+            horizon_days=7,
+            max_age_hours=max_age_hours,
+            force=force,
+            reason=reason,
+        )
+        if result.get("skipped"):
+            return result
+        logger.info(
+            f"📰 News auto-refresh ({reason}) trigger={result.get('trigger')} "
+            f"events={result.get('event_count')} ok={result.get('ok')}"
+        )
+        return result
+
+    def _scheduled_news_refresh_slot(self, now: datetime) -> Optional[str]:
+        """Sunday 22:55 EET; Monday 01:00 & 07:00 EET (2-minute fire window)."""
+        if now.minute >= 2:
+            return None
+        if now.weekday() == 6 and now.hour == 22:
+            return f"sun_2255_{now.strftime('%Y-%m-%d')}"
+        if now.weekday() == 0 and now.hour in (1, 7):
+            return f"mon_{now.hour:02d}00_{now.strftime('%Y-%m-%d')}"
+        return None
+
+    def _run_scheduled_news_refresh(self, now: datetime) -> None:
+        slot = self._scheduled_news_refresh_slot(now)
+        if not slot or slot == self._last_news_scheduled_slot:
+            return
+        self._last_news_scheduled_slot = slot
+        self._ensure_news_cache_fresh(f"schedule:{slot}", force=True)
+
+    def _run_periodic_news_refresh(self, now: datetime) -> None:
+        due = (
+            self._last_periodic_news_refresh is None
+            or (now - self._last_periodic_news_refresh).total_seconds() >= 6 * 3600
+        )
+        if not due:
+            return
+        self._ensure_news_cache_fresh("daemon_6h", max_age_hours=6.0)
+        self._last_periodic_news_refresh = now
+
+    def _filter_war_map_hi_events(self, events: List['NewsEvent']):
+        """High-impact events in the next 7 days (same window as format_war_map)."""
+        now = datetime.now(self.local_tz) if self.local_tz else datetime.now()
+        cutoff_start = now
+        cutoff_end = now + timedelta(days=7)
+        hi_events = []
+        for e in events:
+            if e.impact not in ("High Impact Expected", "High"):
+                continue
+            et = e.time
+            if et.tzinfo is None and self.local_tz:
+                et = self.local_tz.localize(et)
+            elif et.tzinfo and self.local_tz:
+                et = et.astimezone(self.local_tz)
+            if et < cutoff_start or et > cutoff_end:
+                continue
+            hi_events.append((et, e))
+        hi_events.sort(key=lambda x: x[0])
+        return hi_events
+
+    def _send_war_map_telegram(self, war_msg: str, week_key: str) -> bool:
+        if not self.alerts_enabled:
+            logger.warning("📋 WAR MAP skipped — Telegram not configured")
+            return False
+        import requests as _req
+        resp = _req.post(
+            f"{self.base_url}/sendMessage",
+            data={'chat_id': self.chat_id, 'text': war_msg, 'parse_mode': 'HTML'},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            self._war_map_sent_week = week_key
+            self._save_war_map_sent_week(week_key)
+            self._save_pending_news_retry(None)
+            logger.success(f"✅ WAR MAP sent for week {week_key}")
+            return True
+        logger.error(f"❌ WAR MAP Telegram error: {resp.status_code} {resp.text[:80]}")
+        return False
+
+    def _war_map_tick(self, now: datetime) -> None:
+        """
+        Auto-refresh news before WAR MAP; defer when empty but sync OK (mirror lag).
+        """
+        from news_calendar_utils import news_sync_failed, read_upcoming_news_payload
+
+        pending = self._load_pending_news_retry()
+        is_retry = pending is not None
+        if is_retry:
+            if not self._pending_war_map_retry_due(now, pending):
+                return
+            if self._war_map_sent_week == pending.get("week_key"):
+                self._save_pending_news_retry(None)
+                return
+            self._ensure_news_cache_fresh("war_map_retry", force=True)
+        elif not self._should_send_war_map():
+            return
+        else:
+            self._ensure_news_cache_fresh("pre_war_map")
+
+        week_key = self._war_map_week_key(now)
+        raw_wm = self._load_calendar_events(days_ahead=7)
+        hi_pairs = self._filter_war_map_hi_events(raw_wm)
+        payload = read_upcoming_news_payload()
+        sync_fail = news_sync_failed(payload)
+
+        if not hi_pairs and not sync_fail:
+            attempts = int((pending or {}).get("attempts", 0))
+            if attempts < self._war_map_max_retries:
+                self._arm_war_map_news_retry(now, attempts=attempts + 1)
+                return
+            logger.info(
+                f"📋 WAR MAP max retries ({self._war_map_max_retries}) — sending ALL CLEAR"
+            )
+
+        war_msg = self.format_war_map(raw_wm)
+        logger.info("📋 Sending WAR MAP...")
+        self._send_war_map_telegram(war_msg, week_key)
+
     def _should_send_war_map(self) -> bool:
         """
         V12.3 TRIGGER cu FAIL-SAFE — Sunday 23:00 EET SAU Monday oricând dacă
@@ -1002,24 +1202,7 @@ class NewsCalendarMonitor:
         SEP  = "────────────────"
         now  = datetime.now(self.local_tz) if self.local_tz else datetime.now()
 
-        # Filter: HIGH impact only, within next 7 days, ignore "All Day" (no exact time)
-        cutoff_start = now
-        cutoff_end   = now + timedelta(days=7)
-
-        hi_events = []
-        for e in events:
-            if e.impact not in ("High Impact Expected", "High"):
-                continue
-            et = e.time
-            if et.tzinfo is None and self.local_tz:
-                et = self.local_tz.localize(et)
-            elif et.tzinfo and self.local_tz:
-                et = et.astimezone(self.local_tz)
-            if et < cutoff_start or et > cutoff_end:
-                continue
-            hi_events.append((et, e))
-
-        hi_events.sort(key=lambda x: x[0])
+        hi_events = self._filter_war_map_hi_events(events)
 
         # Group by day
         days: Dict[str, list] = {}
@@ -1214,16 +1397,25 @@ class NewsCalendarMonitor:
         logger.info("🗞️ NEWS CALENDAR MONITOR V13.2 — VOLATILITY RADAR")
         logger.info("⏱️  Minute-by-minute scheduler active | 24/7 NO BLOCK")
         logger.info(f"📊 Alerts enabled: {self.alerts_enabled}")
+        logger.info("📋 Sunday  22:55 EET → news_fetcher pre-sync (before WAR MAP)")
         logger.info("📋 Sunday  23:00 EET → WAR MAP (weekly battle plan)")
+        logger.info("📰 Monday  01:00 / 07:00 EET → news_fetcher safety sync")
+        logger.info("📰 Every 6h          → news_fetcher periodic refresh")
         logger.info("⚡ Every minute     → VOLATILITY RADAR (15 min before High Impact)")
         logger.info("🏦 Monday  09:00 EET → MACRO WEEKLY TABLE")
         logger.info("🔥 Știrile = combustibil. Matrix Hunting 24/7.")
         logger.info("="*60 + "\n")
 
-        # Pre-load event cache at startup and refresh every 4 hours
+        # Pre-load event cache at startup and refresh every 4 hours (in-memory sniper list)
         cached_events: List['NewsEvent'] = []
         last_cache_refresh: Optional[datetime] = None
         CACHE_TTL_SECONDS = 4 * 3600  # 4 hours
+
+        # Warm upcoming_news.json on startup if stale / failed
+        try:
+            self._ensure_news_cache_fresh("daemon_startup")
+        except Exception as su:
+            logger.warning(f"⚠️ Startup news refresh skipped: {su}")
 
         iteration = 0
 
@@ -1248,35 +1440,22 @@ class NewsCalendarMonitor:
                 except Exception as ce:
                     logger.error(f"❌ Cache refresh failed: {ce}")
 
+            # ━━━ 📰 Scheduled + periodic news_fetcher sync ━━━
+            try:
+                self._run_scheduled_news_refresh(now)
+                self._run_periodic_news_refresh(now)
+            except Exception as ne:
+                logger.warning(f"⚠️ Scheduled news refresh failed: {ne}")
+
             # ━━━ ⚠️ SNIPER ALERTS — 15-min blackout trigger ━━━
             try:
                 self._send_sniper_alerts(cached_events)
             except Exception as se:
                 logger.error(f"❌ Sniper alert check failed: {se}")
 
-            # ━━━ 📋 WAR MAP — Sunday 23:00 EET ━━━
+            # ━━━ 📋 WAR MAP — Sunday 23:00 EET (+ pending_news_retry) ━━━
             try:
-                if self._should_send_war_map():
-                    logger.info("📋 Sunday 23:00 detected — sending WAR MAP...")
-                    # Fetch full next-week events (not just cached 8 days)
-                    raw_wm = self._load_calendar_events(days_ahead=7)
-                    if not raw_wm:
-                        raw_wm = self.fetch_ctrader_calendar(days_ahead=7)
-                    war_msg = self.format_war_map(raw_wm)
-                    import requests as _req
-                    resp = _req.post(
-                        f"{self.base_url}/sendMessage",
-                        data={'chat_id': self.chat_id, 'text': war_msg, 'parse_mode': 'HTML'},
-                        timeout=15,
-                    )
-                    if resp.status_code == 200:
-                        coming_monday = now + timedelta(days=1)
-                        week_key = coming_monday.strftime("%Y-W%W")
-                        self._war_map_sent_week = week_key
-                        self._save_war_map_sent_week(week_key)
-                        logger.success(f"✅ WAR MAP sent for week {week_key}")
-                    else:
-                        logger.error(f"❌ WAR MAP Telegram error: {resp.status_code} {resp.text[:80]}")
+                self._war_map_tick(now)
             except Exception as we:
                 logger.error(f"❌ WAR MAP send failed: {we}")
 

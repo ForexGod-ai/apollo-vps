@@ -804,6 +804,46 @@ def load_existing_upcoming_payload() -> dict:
         return {}
 
 
+def refresh_upcoming_news(
+    days_ahead: int = 14,
+    debug: bool = False,
+    *,
+    sync_note: Optional[str] = None,
+) -> Dict:
+    """
+    Live ForexFactory fetch (fetch_all_merged) → data/upcoming_news.json.
+    Used by WAR MAP, /news auto-refresh, and scheduled daemon syncs.
+    """
+    note = sync_note or "auto-refresh"
+    merged = fetch_all_merged(days_ahead=days_ahead, debug=debug)
+    provider = (LAST_SOURCE_PROVIDER or "").strip()
+
+    if merged:
+        saved = save_events(merged, source_provider=provider or None)
+        return {
+            "saved": saved,
+            "ok": saved and bool(merged),
+            "event_count": len(merged),
+            "sync_failed": False,
+            "source_provider": provider,
+        }
+
+    saved = save_events(
+        [],
+        source_provider=provider or "sync_failed",
+        allow_empty=True,
+        sync_failed=True,
+        sync_note=note,
+    )
+    return {
+        "saved": saved,
+        "ok": False,
+        "event_count": 0,
+        "sync_failed": True,
+        "source_provider": "sync_failed",
+    }
+
+
 def save_events(
     events: List[Dict],
     source_provider: Optional[str] = None,
