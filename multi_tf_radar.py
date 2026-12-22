@@ -330,9 +330,9 @@ def _fmt_price(val: Optional[float], digits: int = 5) -> str:
     return f"{val:.{digits}f}"
 
 
-# V46.1: Premium/Discount entry band on CHoCH impulse (Daily POI pullback model)
-_RETRACE_ENTRY_MIN = 0.55
-_RETRACE_ENTRY_MAX = 0.85
+# V96: entry band Fib 70–80% on frozen impulse (after IMPULSE_COMPLETE)
+_RETRACE_ENTRY_MIN = 0.70
+_RETRACE_ENTRY_MAX = 0.80
 
 # V47: max bars for Telegram structural alerts (NOT an EXECUTE gate — V46 unchanged)
 # Constants imported from radar_gates
@@ -363,19 +363,53 @@ def _choch_impulse_retrace_pct(
 
 
 def _choch_premium_discount_zone(
-    break_price: float,
-    impulse: float,
+    impulse_extreme: float,
+    impulse_origin: float,
     direction: str,
 ) -> tuple[float, float, float]:
-    """V46.1: 55–85% retrace zone (bottom, top, midpoint)."""
-    if direction == 'bullish':
-        z_top = break_price - impulse * _RETRACE_ENTRY_MIN
-        z_bottom = break_price - impulse * _RETRACE_ENTRY_MAX
-    else:
-        z_bottom = break_price + impulse * _RETRACE_ENTRY_MIN
-        z_top = break_price + impulse * _RETRACE_ENTRY_MAX
-    lo, hi = min(z_bottom, z_top), max(z_bottom, z_top)
-    return lo, hi, (lo + hi) / 2.0
+    """V96: 70–80% Fib zone on frozen impulse (extreme ↔ origin)."""
+    from radar_gates import fib_entry_zone_70_80
+
+    lo, hi = fib_entry_zone_70_80(
+        float(impulse_extreme), float(impulse_origin), direction,
+    )
+    if lo is None or hi is None:
+        return 0.0, 0.0, 0.0
+    return float(lo), float(hi), (float(lo) + float(hi)) / 2.0
+
+
+def _resolve_h4_entry_zone_from_impulse(
+    df: 'pd.DataFrame',
+    leg_start_idx: int,
+    leg_end_idx: int,
+    direction: str,
+    impulse_origin: float,
+    impulse_extreme: float,
+    impulse_complete: bool,
+) -> tuple:
+    """Returns (zone_lo, zone_hi, zone_mid, source, fvg_obj)."""
+    if not impulse_complete:
+        return None, None, None, 'tracking', None
+    from smc_detector.fvg import FvgMixin
+    from radar_gates import fib_entry_zone_70_80
+
+    fvg = FvgMixin.select_largest_unmitigated_fvg_in_impulse_leg(
+        df,
+        leg_start_idx,
+        leg_end_idx,
+        direction,
+        impulse_origin,
+        impulse_extreme,
+    )
+    if fvg is not None:
+        lo = min(float(fvg.bottom), float(fvg.top))
+        hi = max(float(fvg.bottom), float(fvg.top))
+        return lo, hi, (lo + hi) / 2.0, 'fvg', fvg
+    lo, hi = fib_entry_zone_70_80(
+        float(impulse_extreme), float(impulse_origin), direction,
+    )
+    mid = (float(lo) + float(hi)) / 2.0 if lo is not None and hi is not None else None
+    return lo, hi, mid, 'fib_70_80', None
 
 
 def _v46_entry_status_and_note(
@@ -386,7 +420,7 @@ def _v46_entry_status_and_note(
     retrace_pct: float,
     choch_bars_ago: int,
 ) -> tuple['PullbackStatus', str]:
-    """V46.1: EXECUTE on POI + 55–85% retrace or CHoCH FVG — 4H only, no ≤3 bar gate."""
+    """V96: EXECUTE on POI + frozen FVG or Fib 70–80% — after IMPULSE_COMPLETE."""
     exec_st = PullbackStatus.EXECUTE_NOW_4H
     wait_st = PullbackStatus.WAITING_4H_PULLBACK
     if in_poi_entry:
@@ -401,20 +435,20 @@ def _v46_entry_status_and_note(
         )
     if not in_poi_entry and _RETRACE_ENTRY_MIN <= retrace_pct <= _RETRACE_ENTRY_MAX:
         note = (
-            f"⏳ retrace {retrace_pct * 100:.1f}% in 55–85% dar POI Daily inactiv"
+            f"⏳ in zona intrare dar POI Daily inactiv"
         )
     elif retrace_pct > _RETRACE_ENTRY_MAX:
         note = (
             f"⏳ retrace {retrace_pct * 100:.1f}% > {_RETRACE_ENTRY_MAX * 100:.0f}% — "
-            f"asteptam re-intrare in Premium/Discount 55–85% sau FVG CHoCH"
+            f"asteptam re-intrare in FVG / Fib 70–80%"
         )
     elif retrace_pct < _RETRACE_ENTRY_MIN:
         note = (
             f"⏳ retrace {retrace_pct * 100:.1f}% < {_RETRACE_ENTRY_MIN * 100:.0f}% — "
-            f"asteptam Premium/Discount 55–85% sau FVG CHoCH"
+            f"asteptam FVG / Fib 70–80%"
         )
     else:
-        note = f"⏳ retrace {retrace_pct * 100:.1f}% — asteptam POI + 55–85% / FVG CHoCH"
+        note = f"⏳ asteptam POI + zona FVG / Fib 70–80%"
     return wait_st, note
 
 
@@ -1078,6 +1112,13 @@ class TimeframeAnalysis:
     initial_choch_price: Optional[float] = None
     # V53: retrace >200% — CHoCH valid, entry așteaptă re-intrare în bandă 60–80%
     overshoot_stale: bool = False
+    # V96: impulse tracking → frozen entry zone
+    impulse_complete: bool = False
+    impulse_extreme_bar_idx: Optional[int] = None
+    bars_since_extreme: int = 0
+    entry_zone_low: Optional[float] = None
+    entry_zone_high: Optional[float] = None
+    entry_zone_source: str = 'tracking'  # tracking | fvg | fib_70_80
 
 
 @dataclass
@@ -1570,8 +1611,14 @@ class MultiTFRadar:
         impulse_origin: Optional[float] = None,
         impulse_extreme: Optional[float] = None,
         initial_choch_price: Optional[float] = None,
+        impulse_complete: bool = False,
+        impulse_extreme_bar_idx: Optional[int] = None,
+        bars_since_extreme: int = 0,
+        entry_zone_low: Optional[float] = None,
+        entry_zone_high: Optional[float] = None,
+        entry_zone_source: str = 'tracking',
     ) -> TimeframeAnalysis:
-        """V49: entry secvențial — touch POI (latch) apoi retrace 60–80% pe CHoCH/BOS."""
+        """V96: POI latch → TRACKING_IMPULSE → IMPULSE_COMPLETE → FVG / Fib 70–80%."""
         wait_pb = PullbackStatus.WAITING_4H_PULLBACK
         _st = (signal_type or 'CHoCH').upper()
         if _st == 'BOS':
@@ -1714,29 +1761,57 @@ class MultiTFRadar:
                 bos_direction=_bos_direction_val,
                 bos_bars_ago=_bos_bars_ago_val,
                 signal_type=signal_type,
+                impulse_origin=impulse_origin,
+                impulse_extreme=impulse_extreme,
             )
 
-        _zone_break = (
-            float(impulse_extreme)
-            if impulse_extreme is not None
-            else choch_break_price
-        )
-        zone_bottom, zone_top, zone_entry = _choch_premium_discount_zone(
-            _zone_break, impulse_size, choch_direction,
-        )
-        in_retrace_band = (
-            zone_bottom <= current_price <= zone_top
-            and _RETRACE_ENTRY_MIN <= retrace_pct <= _RETRACE_ENTRY_MAX
-        )
-        in_choch_fvg = False
-        fvg_top_out, fvg_bottom_out = zone_top, zone_bottom
-        if latest_fvg is not None:
-            fvg_lo = min(float(latest_fvg.bottom), float(latest_fvg.top))
-            fvg_hi = max(float(latest_fvg.bottom), float(latest_fvg.top))
-            in_choch_fvg = fvg_lo <= current_price <= fvg_hi
-            fvg_top_out, fvg_bottom_out = fvg_hi, fvg_lo
+        if not impulse_complete:
+            _radar_print(
+                f"  ⏳ [V96 TRACKING_IMPULSE] {symbol}: "
+                f"bars_since_extreme={bars_since_extreme} — zona intrare înghețată la IMPULSE_COMPLETE"
+            )
+            sys.stdout.flush()
+            return TimeframeAnalysis(
+                timeframe=timeframe_display,
+                choch_detected=_choch_detected_val,
+                choch_direction=choch_direction,
+                choch_time=choch_time_str,
+                choch_price=choch_price,
+                fvg_detected=False,
+                status=wait_pb,
+                equilibrium=choch_equilibrium,
+                h4_sl_price=h4_sl_price,
+                choch_bars_ago=_choch_bars_ago,
+                retrace_pct=retrace_pct,
+                bos_detected=_bos_flag_val,
+                bos_direction=_bos_direction_val,
+                bos_bars_ago=_bos_bars_ago_val,
+                signal_type=signal_type,
+                impulse_origin=impulse_origin,
+                impulse_extreme=impulse_extreme,
+                initial_choch_price=initial_choch_price,
+                impulse_complete=False,
+                impulse_extreme_bar_idx=impulse_extreme_bar_idx,
+                bars_since_extreme=bars_since_extreme,
+                entry_zone_source='tracking',
+            )
+
+        zone_bottom = entry_zone_low
+        zone_top = entry_zone_high
+        if zone_bottom is None or zone_top is None:
+            zone_bottom, zone_top, zone_entry = _choch_premium_discount_zone(
+                float(impulse_extreme),
+                float(impulse_origin),
+                choch_direction,
+            )
+        else:
+            zone_bottom, zone_top = float(zone_bottom), float(zone_top)
+            zone_entry = (zone_bottom + zone_top) / 2.0
+        in_entry_zone = zone_bottom <= current_price <= zone_top
+        in_choch_fvg = entry_zone_source == 'fvg' and in_entry_zone
+        fvg_top_out, fvg_bottom_out = max(zone_top, zone_bottom), min(zone_top, zone_bottom)
         _poi_ok = daily_in_poi or poi_touch_latched
-        in_poi_entry = _poi_ok and (in_retrace_band or in_choch_fvg)
+        in_poi_entry = _poi_ok and in_entry_zone
 
         status, sniper_note = _v46_entry_status_and_note(
             timeframe_display,
@@ -1747,7 +1822,7 @@ class MultiTFRadar:
             _choch_bars_ago,
         )
 
-        if in_retrace_band:
+        if in_entry_zone:
             distance_to_fvg_pips = 0.0
         elif choch_direction == 'bullish':
             distance_to_fvg_pips = abs(current_price - zone_top) / pip_size
@@ -1763,7 +1838,13 @@ class MultiTFRadar:
             )
         sys.stdout.flush()
 
-        fvg_source = "structural" if latest_fvg else "premium_discount"
+        fvg_source = (
+            "structural"
+            if entry_zone_source == 'fvg'
+            else "fibo_fallback"
+            if entry_zone_source == 'fib_70_80'
+            else "premium_discount"
+        )
         eq_val = choch_equilibrium if choch_equilibrium else zone_entry
         _sig_label = signal_type.upper()
         _anchor = impulse_origin if impulse_origin is not None else swing_broken_price
@@ -1774,8 +1855,8 @@ class MultiTFRadar:
             f"({impulse_size / pip_size:.1f}p)"
         )
         _radar_print(
-            f"     Zone 55–85%: [{zone_bottom:.5f}–{zone_top:.5f}] | "
-            f"Retrace={retrace_pct * 100:.1f}% | in_fvg={in_choch_fvg} | "
+            f"     Zone [{entry_zone_source}]: [{zone_bottom:.5f}–{zone_top:.5f}] | "
+            f"Retrace={retrace_pct * 100:.1f}% | in_zone={in_entry_zone} | "
             f"in_poi={daily_in_poi} | latched={poi_touch_latched} | {sniper_note}"
         )
         sys.stdout.flush()
@@ -1806,6 +1887,12 @@ class MultiTFRadar:
             impulse_origin=impulse_origin,
             impulse_extreme=impulse_extreme,
             initial_choch_price=initial_choch_price,
+            impulse_complete=True,
+            impulse_extreme_bar_idx=impulse_extreme_bar_idx,
+            bars_since_extreme=bars_since_extreme,
+            entry_zone_low=zone_bottom,
+            entry_zone_high=zone_top,
+            entry_zone_source=entry_zone_source,
         )
 
     def _v47_pick_structural_signal(
@@ -1902,6 +1989,9 @@ class MultiTFRadar:
             _h4_impulse_origin = _h4.get('impulse_origin')
             _h4_impulse_extreme = _h4.get('impulse_extreme')
             _h4_initial_choch = _h4.get('initial_choch_price')
+            _h4_impulse_complete = bool(_h4.get('impulse_complete'))
+            _h4_extreme_bar = _h4.get('impulse_extreme_bar_idx')
+            _h4_bars_since_extreme = int(_h4.get('bars_since_extreme') or 0)
             _major_h, _major_l = [], []
 
             # ── V25.1: BOS RECENCY — calculat INDEPENDENT, ÎNAINTE de filtrare fereastră ──
@@ -2173,37 +2263,43 @@ class MultiTFRadar:
                 _radar_print(f"  ⚠️ [V31.0 SL] Eroare calcul structural SL: {_sl_err}")
                 sys.stdout.flush()
 
-            # Detect FVG created by CHoCH
-            # detect_fvg() returns a single FVG object or None (not a list)
-            # V19.2 FIX 1: wrap in try/except — smc_detector.detect_fvg() poate crapa cu
-            # ValueError/f-string crash intern. Prinsă eroarea → forțăm Fibo Fallback.
-            latest_fvg = None
-            try:
-                latest_fvg = smc_detector.detect_fvg(
-                    df,
-                    latest_choch if signal_type == 'CHoCH' else None,
-                )
-            except Exception as fvg_err:
-                _radar_print(f"  ⚠️ [PATCH RADAR] detect_fvg structural crash caught: {fvg_err}")
-                _radar_print(f"  ⚠️ [PATCH RADAR] Forcing V15.4 Fibo Fallback.")
-                sys.stdout.flush()
-                latest_fvg = None
-
-            # V37.1: Respinge FVG cu OHLC corupt (tick aberrant / scala gresita)
-            if latest_fvg and not self._fvg_prices_sane(
-                current_price, latest_fvg.top, latest_fvg.bottom
+            _ez_lo, _ez_hi, _ez_mid, _ez_src, _leg_fvg = (None, None, None, 'tracking', None)
+            if (
+                _h4_impulse_complete
+                and _h4_impulse_origin is not None
+                and _h4_impulse_extreme is not None
             ):
-                _radar_out(
-                    f"  [!] [V37.1 FVG GUARD] {symbol} {timeframe_display}: "
-                    f"FVG [{latest_fvg.bottom:.5f}-{latest_fvg.top:.5f}] vs pret {current_price:.5f} "
-                    f"= date corupte, folosim Fibo Fallback"
+                _leg_end = (
+                    int(_h4_extreme_bar)
+                    if _h4_extreme_bar is not None
+                    else choch_index
                 )
-                logger.warning(
-                    f"{symbol} {timeframe_display} FVG rejected: "
-                    f"[{latest_fvg.bottom}-{latest_fvg.top}] vs price {current_price}"
+                _ez_lo, _ez_hi, _ez_mid, _ez_src, _leg_fvg = _resolve_h4_entry_zone_from_impulse(
+                    df,
+                    choch_index,
+                    _leg_end,
+                    choch_direction,
+                    float(_h4_impulse_origin),
+                    float(_h4_impulse_extreme),
+                    True,
                 )
-                latest_fvg = None
-            
+                if _leg_fvg and not self._fvg_prices_sane(
+                    current_price, _leg_fvg.top, _leg_fvg.bottom,
+                ):
+                    from radar_gates import fib_entry_zone_70_80
+                    _ez_lo, _ez_hi = fib_entry_zone_70_80(
+                        float(_h4_impulse_extreme),
+                        float(_h4_impulse_origin),
+                        choch_direction,
+                    )
+                    _ez_src = 'fib_70_80'
+                    _leg_fvg = None
+                _radar_print(
+                    f"  [V96 ENTRY ZONE] {symbol} source={_ez_src} "
+                    f"[{_fmt_price(_ez_lo)}–{_fmt_price(_ez_hi)}] complete=True"
+                )
+                sys.stdout.flush()
+
             return self._build_v46_choch_entry_analysis(
                 symbol=symbol,
                 timeframe=timeframe,
@@ -2224,11 +2320,17 @@ class MultiTFRadar:
                 _bos_trigger_bars_ago=_bos_trigger_bars_ago,
                 daily_in_poi=daily_in_poi,
                 poi_touch_latched=poi_touch_latched,
-                latest_fvg=latest_fvg,
+                latest_fvg=_leg_fvg,
                 signal_type=signal_type,
                 impulse_origin=_h4_impulse_origin,
                 impulse_extreme=_h4_impulse_extreme,
                 initial_choch_price=_h4_initial_choch,
+                impulse_complete=_h4_impulse_complete,
+                impulse_extreme_bar_idx=_h4_extreme_bar,
+                bars_since_extreme=_h4_bars_since_extreme,
+                entry_zone_low=_ez_lo,
+                entry_zone_high=_ez_hi,
+                entry_zone_source=_ez_src,
             )
         
         except Exception as e:
@@ -2893,6 +2995,46 @@ class MultiTFRadar:
         elif sig == 'CHOCH' and tf_4h.choch_detected and not setup.get('h4_choch_alert_sent') and not ok_4h:
             _log_alert_skip('4H', post_poi_4h, bars_4h, retrace_4h, reason_4h)
 
+        if (
+            setup.get('_impulse_just_completed')
+            and not setup.get('h4_impulse_complete_alert_sent')
+        ):
+            def _emit_impulse_complete_alert() -> None:
+                iext = getattr(tf_4h, 'impulse_extreme', None)
+                break_key = (
+                    f"IMPULSE_COMPLETE|{tf_4h.choch_time}|{iext}"
+                )
+                from telegram_alert_dedup import claim_4h_structural_alert
+
+                if not claim_4h_structural_alert(
+                    sym, setup.get('direction', ''), break_key,
+                ):
+                    setup['h4_impulse_complete_alert_sent'] = True
+                    self._flush_choch_alerts_to_json(setup)
+                    return
+                setup['h4_impulse_complete_alert_sent'] = True
+                self._flush_choch_alerts_to_json(setup)
+                try:
+                    from telegram_notifier import TelegramNotifier
+                    tn = TelegramNotifier()
+                    df_4h = self.get_historical_data(sym, 'H4', 300)
+                    tn.send_4h_structural_alert(
+                        setup,
+                        df_4h,
+                        signal_type=sig,
+                        tf_data=tf_4h,
+                        alert_phase='impulse_complete',
+                    )
+                    logger.success(
+                        f"[V96] 4H IMPULSE_COMPLETE entry zone alert: {sym}"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[V96] IMPULSE_COMPLETE Telegram failed for {sym}: {e}"
+                    )
+
+            _emit_impulse_complete_alert()
+
     def _arm_execute_now(self, setup: dict, result: 'MultiTFResult', exec_tf: str,
                          source: str = 'trigger') -> None:
         """V37.5/6: Seteaza EXECUTE_NOW, flush instant JSON, Telegram o singura data per setup."""
@@ -2983,7 +3125,7 @@ class MultiTFRadar:
         )
         logger.success(
             f"[V46 EXECUTE_NOW {source.upper()} {exec_tf}] {result.symbol} {result.direction} "
-            f"-> EXECUTE_NOW=True | POI + Premium/Discount 60–80% "
+            f"-> EXECUTE_NOW=True | POI + FVG / Fib 70–80% "
             f"| Zona: {exec_zone} | Retrace={_retrace_log} | Pret={result.current_price:.5f} | {exec_eq}"
         )
 
@@ -3024,6 +3166,7 @@ class MultiTFRadar:
         FIX #5: Direction matching non-case-sensitive.
         """
         _macro_dir = 'bullish' if result.direction == 'LONG' else 'bearish'
+        _prev_impulse_complete = bool(setup.get('radar_4h_impulse_complete'))
 
         # 💎 4H RADAR DATA
         if result.tf_4h.choch_detected:
@@ -3039,6 +3182,21 @@ class MultiTFRadar:
                 setup['radar_4h_impulse_origin'] = result.tf_4h.impulse_origin
             if getattr(result.tf_4h, 'impulse_extreme', None) is not None:
                 setup['radar_4h_impulse_extreme'] = result.tf_4h.impulse_extreme
+            setup['radar_4h_impulse_complete'] = bool(
+                getattr(result.tf_4h, 'impulse_complete', False),
+            )
+            setup['radar_4h_bars_since_extreme'] = int(
+                getattr(result.tf_4h, 'bars_since_extreme', 0) or 0,
+            )
+            _ez_lo = getattr(result.tf_4h, 'entry_zone_low', None)
+            _ez_hi = getattr(result.tf_4h, 'entry_zone_high', None)
+            if _ez_lo is not None:
+                setup['radar_4h_entry_zone_low'] = _ez_lo
+            if _ez_hi is not None:
+                setup['radar_4h_entry_zone_high'] = _ez_hi
+            setup['radar_4h_entry_zone_source'] = (
+                getattr(result.tf_4h, 'entry_zone_source', None) or 'tracking'
+            )
         else:
             setup['radar_4h_choch_detected'] = False
 
@@ -3329,7 +3487,12 @@ class MultiTFRadar:
         if setup.get('daily_target_price') and not setup.get('daily_tp_price'):
             setup['daily_tp_price'] = setup['daily_target_price']
 
+        setup['_impulse_just_completed'] = (
+            bool(getattr(result.tf_4h, 'impulse_complete', False))
+            and not _prev_impulse_complete
+        )
         self._maybe_send_choch_alerts(setup, result, _macro_dir)
+        setup.pop('_impulse_just_completed', None)
 
     def _apply_lifecycle_gates(self, setups: list) -> list:
         """V33: Cele 3 Porti de Invalidare — singura responsabilitate a Radarului

@@ -158,14 +158,53 @@ def _extend_impulse_to_bar(
     from_i: int,
     to_i: int,
 ) -> float:
+    ext, _, _, _ = _track_impulse_extreme(
+        df, direction, extreme, from_i, to_i,
+    )
+    return ext
+
+
+def _track_impulse_extreme(
+    df: pd.DataFrame,
+    direction: str,
+    extreme: float,
+    from_i: int,
+    to_i: int,
+) -> Tuple[float, int, bool, int]:
+    """
+  Track body extreme from from_i..to_i. impulse_complete after 2 consecutive
+    bars past extreme_bar without a new HH (bull) or LL (bear).
+    """
     d = str(direction).lower()
     ext = float(extreme)
-    for j in range(from_i, to_i + 1):
+    extreme_bar = int(from_i)
+    consec = 0
+    impulse_complete = False
+    for j in range(int(from_i), int(to_i) + 1):
         if d == 'bullish':
-            ext = max(ext, _body_high(df, j))
+            bh = _body_high(df, j)
+            if bh > ext:
+                ext = bh
+                extreme_bar = j
+                consec = 0
+            elif j > extreme_bar and bh <= ext:
+                consec += 1
+            elif j > extreme_bar:
+                consec = 0
         else:
-            ext = min(ext, _body_low(df, j))
-    return ext
+            bl = _body_low(df, j)
+            if bl < ext:
+                ext = bl
+                extreme_bar = j
+                consec = 0
+            elif j > extreme_bar and bl >= ext:
+                consec += 1
+            elif j > extreme_bar:
+                consec = 0
+        if consec >= 2:
+            impulse_complete = True
+    bars_since_extreme = max(0, int(to_i) - extreme_bar)
+    return ext, extreme_bar, impulse_complete, bars_since_extreme
 
 
 def _poi_start_index(df: pd.DataFrame, poi_touch_time) -> int:
@@ -428,14 +467,19 @@ def run_h4_range_engine(
                 ei,
                 'choch' if signal_type == 'CHoCH' else 'bos',
             )
-        impulse_extreme = _extend_impulse_to_bar(
-            df,
-            latest_event.direction,
-            impulse_origin,
-            impulse_extreme,
-            ei,
-            len(df) - 1,
+        impulse_extreme, impulse_extreme_bar_idx, impulse_complete, bars_since_extreme = (
+            _track_impulse_extreme(
+                df,
+                latest_event.direction,
+                impulse_extreme,
+                ei,
+                len(df) - 1,
+            )
         )
+    else:
+        impulse_extreme_bar_idx = None
+        impulse_complete = False
+        bars_since_extreme = 0
 
     hl = hh = lh = ll = None
     if bias == 'bullish':
@@ -453,6 +497,9 @@ def run_h4_range_engine(
         'bias': bias,
         'impulse_origin': impulse_origin,
         'impulse_extreme': impulse_extreme,
+        'impulse_complete': impulse_complete,
+        'impulse_extreme_bar_idx': impulse_extreme_bar_idx,
+        'bars_since_extreme': bars_since_extreme,
         'initial_choch_price': initial_choch_price,
         'hl': hl,
         'hh': hh,

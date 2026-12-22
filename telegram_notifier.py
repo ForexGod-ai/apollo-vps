@@ -519,9 +519,9 @@ def format_4h_structural_alert(
     tf_data=None,
     signal_type: str = 'CHoCH',
     live_price: Optional[float] = None,
+    alert_phase: str = 'structural',
 ) -> str:
-    """V94 — alertă structurală 4H (CHoCH/BOS, POI, Fib 60–80%, SL/TP orientative)."""
-    from radar_gates import fib_entry_zone_60_80
+    """V96 — alertă 4H; zona intrare din radar (FVG / Fib 70–80%), nu recalcul local."""
 
     symbol = setup_data.get('symbol', 'UNKNOWN')
     sig = (signal_type or setup_data.get('radar_4h_signal_type') or 'CHoCH').upper()
@@ -579,35 +579,46 @@ def format_4h_structural_alert(
     break_fmt = format_telegram_price(symbol, float(break_px)) if break_px is not None else '—'
     bars_txt = str(bars_ago) if bars_ago is not None and bars_ago != 9999 else '?'
 
-    fib_lo, fib_hi = None, None
-    _io = (
-        getattr(tf_data, 'impulse_origin', None)
-        or setup_data.get('radar_4h_impulse_origin')
+    impulse_complete = bool(
+        getattr(tf_data, 'impulse_complete', False)
+        if tf_data is not None
+        else setup_data.get('radar_4h_impulse_complete')
     )
-    _ie = (
-        getattr(tf_data, 'impulse_extreme', None)
-        or setup_data.get('radar_4h_impulse_extreme')
+    entry_src = (
+        getattr(tf_data, 'entry_zone_source', None)
+        if tf_data is not None
+        else setup_data.get('radar_4h_entry_zone_source')
+    ) or 'tracking'
+    ez_lo = (
+        getattr(tf_data, 'entry_zone_low', None)
+        if tf_data is not None
+        else setup_data.get('radar_4h_entry_zone_low')
     )
-    if _io is not None and _ie is not None:
-        fib_lo, fib_hi = fib_entry_zone_60_80(
-            float(_ie), float(_io), str(struct_dir),
+    ez_hi = (
+        getattr(tf_data, 'entry_zone_high', None)
+        if tf_data is not None
+        else setup_data.get('radar_4h_entry_zone_high')
+    )
+    zone_line = '—'
+    if ez_lo is not None and ez_hi is not None:
+        zone_line = (
+            f"{format_telegram_price(symbol, float(ez_lo))} – "
+            f"{format_telegram_price(symbol, float(ez_hi))}"
         )
+    if entry_src == 'fvg':
+        zone_label = 'Zonă intrare (Cel mai mare FVG)'
+    elif entry_src == 'fib_70_80':
+        zone_label = 'Zonă intrare (Fib 70–80%)'
     else:
-        eq = getattr(tf_data, 'equilibrium', None) if tf_data is not None else None
-        if break_px is not None and eq is not None:
-            try:
-                swing_est = 2.0 * float(eq) - float(break_px)
-                fib_lo, fib_hi = fib_entry_zone_60_80(
-                    float(break_px), swing_est, str(struct_dir),
-                )
-            except (TypeError, ValueError):
-                pass
-    fib_line = '—'
-    if fib_lo is not None and fib_hi is not None:
-        fib_line = (
-            f"{format_telegram_price(symbol, fib_lo)} – "
-            f"{format_telegram_price(symbol, fib_hi)}"
+        zone_label = 'Zonă intrare'
+    status_line = ''
+    if not impulse_complete:
+        status_line = (
+            "⏳ <b>Status:</b> TRACKING_IMPULSE "
+            "(așteptăm 2 bare 4H fără nou extrem pentru zona finală)\n"
         )
+    elif alert_phase == 'impulse_complete':
+        status_line = "✅ <b>Status:</b> IMPULSE_COMPLETE — zonă de intrare înghețată\n"
 
     h4_sl = setup_data.get('h4_sl_price')
     d1_tp = setup_data.get('take_profit') or setup_data.get('daily_target_price')
@@ -632,12 +643,16 @@ def format_4h_structural_alert(
         '',
         f"📦 POI D1: <code>{poi_line}</code>",
         semnal_line,
-        f"🎯 Zonă intrare (Retrace 60–80%): <code>{fib_line}</code>",
+    ]
+    if status_line:
+        lines.append(status_line)
+    lines.extend([
+        f"🎯 {zone_label}: <code>{zone_line}</code>",
         f"🛑 SL orientativ: <code>{sl_txt}</code> · 🏁 TP D1: <code>{tp_txt}</code>",
         f"\n{sep}",
-        "⏳ <b>Acțiune:</b> Așteptăm retrace în zona 60–80% → <b>EXECUTE NOW</b>",
+        "⏳ <b>Acțiune:</b> Așteptăm preț în zona FVG / Fib 70–80% → <b>EXECUTE NOW</b>",
         _choch_monitoring_levels_line(),
-    ]
+    ])
     if live_price is not None:
         lines.insert(
             3,
@@ -870,6 +885,7 @@ class TelegramNotifier:
         df_4h: pd.DataFrame,
         signal_type: str = 'CHoCH',
         tf_data=None,
+        alert_phase: str = 'structural',
     ) -> bool:
         """
         V62: Alertă 4H — CHoCH/BOS, photo+caption hibrid RO, fallback text.
@@ -882,7 +898,11 @@ class TelegramNotifier:
 
             live_price = _live_price_from_df(df_4h)
             caption = format_4h_structural_alert(
-                setup_data, tf_data=tf_data, signal_type=sig, live_price=live_price,
+                setup_data,
+                tf_data=tf_data,
+                signal_type=sig,
+                live_price=live_price,
+                alert_phase=alert_phase,
             )
 
             break_px = (

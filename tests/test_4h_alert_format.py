@@ -39,15 +39,39 @@ def _tf(**extra):
 
 
 def test_choch_caption_v94_layout():
-    cap = format_4h_structural_alert(_setup(), tf_data=_tf(), signal_type='CHoCH', live_price=165.234)
+    cap = format_4h_structural_alert(
+        _setup(
+            radar_4h_entry_zone_low=164.2,
+            radar_4h_entry_zone_high=164.8,
+            radar_4h_entry_zone_source='fib_70_80',
+            radar_4h_impulse_complete=True,
+        ),
+        tf_data=_tf(
+            impulse_complete=True,
+            entry_zone_low=164.2,
+            entry_zone_high=164.8,
+            entry_zone_source='fib_70_80',
+        ),
+        signal_type='CHoCH',
+        live_price=165.234,
+    )
     assert 'EURJPY' in cap
     assert '🔴' in cap
     assert 'CHoCH 4H' in cap
     assert 'POI D1' in cap
     assert 'Semnal 4H' in cap
     assert '2 bare' in cap
-    assert 'Zonă intrare (Retrace 60–80%)' in cap
+    assert 'Fib 70–80%' in cap
     assert 'EXECUTE NOW' in cap
+
+
+def test_choch_caption_tracking_impulse_status():
+    cap = format_4h_structural_alert(
+        _setup(radar_4h_impulse_complete=False),
+        tf_data=_tf(impulse_complete=False),
+        signal_type='CHoCH',
+    )
+    assert 'TRACKING_IMPULSE' in cap
 
 
 def test_bos_signal_type_in_header():

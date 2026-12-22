@@ -59,6 +59,103 @@ class FvgMixin:
                 return True
         return False
 
+    @classmethod
+    def scan_fvgs_in_index_range(
+        cls,
+        df: pd.DataFrame,
+        start_idx: int,
+        end_idx: int,
+        orderflow_direction: str,
+    ) -> List[FVG]:
+        """Wick-to-wick FVGs with candle index in [start_idx, end_idx]."""
+        all_fvgs: List[FVG] = []
+        if df is None or len(df) < 3:
+            return all_fvgs
+        start_idx = max(0, int(start_idx))
+        end_idx = min(int(end_idx), len(df) - 2)
+        search_end = min(end_idx, len(df) - 2)
+        d = (orderflow_direction or '').lower()
+        for i in range(start_idx + 1, search_end):
+            if d == 'bullish':
+                if df['high'].iloc[i - 1] < df['low'].iloc[i + 1]:
+                    gap_top = float(df['low'].iloc[i + 1])
+                    gap_bottom = float(df['high'].iloc[i - 1])
+                    gap_size = gap_top - gap_bottom
+                    if gap_size > 0 and (gap_size / gap_bottom) >= 0.0005:
+                        all_fvgs.append(
+                            FVG(
+                                index=i,
+                                direction='bullish',
+                                top=gap_top,
+                                bottom=gap_bottom,
+                                middle=(gap_top + gap_bottom) / 2,
+                                candle_time=(
+                                    df['time'].iloc[i]
+                                    if 'time' in df.columns
+                                    else i
+                                ),
+                                is_filled=False,
+                                associated_choch=None,
+                            )
+                        )
+            elif d == 'bearish':
+                if df['low'].iloc[i - 1] > df['high'].iloc[i + 1]:
+                    gap_top = float(df['low'].iloc[i - 1])
+                    gap_bottom = float(df['high'].iloc[i + 1])
+                    gap_size = gap_top - gap_bottom
+                    if gap_size > 0 and (gap_size / gap_bottom) >= 0.0005:
+                        all_fvgs.append(
+                            FVG(
+                                index=i,
+                                direction='bearish',
+                                top=gap_top,
+                                bottom=gap_bottom,
+                                middle=(gap_top + gap_bottom) / 2,
+                                candle_time=(
+                                    df['time'].iloc[i]
+                                    if 'time' in df.columns
+                                    else i
+                                ),
+                                is_filled=False,
+                                associated_choch=None,
+                            )
+                        )
+        return all_fvgs
+
+    @classmethod
+    def select_largest_unmitigated_fvg_in_impulse_leg(
+        cls,
+        df: pd.DataFrame,
+        leg_start_idx: int,
+        leg_end_idx: int,
+        orderflow_direction: str,
+        impulse_origin: float,
+        impulse_extreme: float,
+    ) -> Optional[FVG]:
+        """Largest gap FVG in frozen impulse leg, P/D half vs EQ, not mitigated by close."""
+        eq = (float(impulse_origin) + float(impulse_extreme)) / 2.0
+        leg_lo = min(float(impulse_origin), float(impulse_extreme))
+        leg_hi = max(float(impulse_origin), float(impulse_extreme))
+        d = (orderflow_direction or '').lower()
+        raw = cls.scan_fvgs_in_index_range(
+            df, leg_start_idx, leg_end_idx, d,
+        )
+        valid: List[FVG] = []
+        for fvg in raw:
+            if fvg.direction != d:
+                continue
+            if cls.fvg_mitigated_by_daily_close(df, fvg):
+                continue
+            if fvg.top < leg_lo or fvg.bottom > leg_hi:
+                continue
+            mid = float(fvg.middle)
+            if d == 'bearish' and mid < eq:
+                continue
+            if d == 'bullish' and mid > eq:
+                continue
+            valid.append(fvg)
+        return cls._pick_largest_gap(valid)
+
     DECISIONAL_RETRACE_LO = 0.52
     DECISIONAL_RETRACE_HI = 0.78
     EXTREME_RETRACE_HI = 0.98

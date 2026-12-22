@@ -105,7 +105,7 @@ def test_pullback_70pct_in_entry_band_execute_now():
     retrace, impulse = h4_impulse_retrace_pct(origin, extreme, current, "bearish")
     assert impulse > 0
     assert 0.65 <= retrace <= 0.75
-    lo, hi, _mid = _choch_premium_discount_zone(extreme, impulse, "bearish")
+    lo, hi, _mid = _choch_premium_discount_zone(extreme, origin, "bearish")
     in_band = lo <= current <= hi and _RETRACE_ENTRY_MIN <= retrace <= _RETRACE_ENTRY_MAX
     assert in_band
     assert _RETRACE_ENTRY_MIN <= retrace <= _RETRACE_ENTRY_MAX

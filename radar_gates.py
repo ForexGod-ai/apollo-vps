@@ -140,6 +140,30 @@ def h4_move_exhausted_vs_d1_tp(
     return False, ''
 
 
+def fib_entry_zone_70_80(
+    break_price: float,
+    swing_broken_price: float,
+    direction: str,
+) -> tuple[Optional[float], Optional[float]]:
+    """V96: 70–80% retrace band on frozen 4H impulse (entry fallback)."""
+    try:
+        bp = float(break_price)
+        sb = float(swing_broken_price)
+    except (TypeError, ValueError):
+        return None, None
+    impulse = abs(bp - sb)
+    if impulse <= 0:
+        return None, None
+    d = str(direction or '').lower()
+    if d == 'bullish':
+        fib_70 = bp - impulse * 0.70
+        fib_80 = bp - impulse * 0.80
+        return min(fib_70, fib_80), max(fib_70, fib_80)
+    fib_70 = bp + impulse * 0.70
+    fib_80 = bp + impulse * 0.80
+    return min(fib_70, fib_80), max(fib_70, fib_80)
+
+
 def fib_entry_zone_60_80(
     break_price: float,
     swing_broken_price: float,
